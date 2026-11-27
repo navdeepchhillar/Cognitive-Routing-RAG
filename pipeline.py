@@ -22,6 +22,7 @@ cached, exactly like the phase modules.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -272,12 +273,12 @@ def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], 
     raise last
 
 
-def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "auto",
-                 threshold: float = 0.30, top_k: int = 4, min_context_score: float = 0.20) -> Dict:
+def prepare(prompt: str, bot: str = "auto", threshold: float = 0.30, top_k: int = 4,
+            min_context_score: float = 0.20) -> Dict:
+    """Stages 1-3 (safety, persona routing, retrieval): fast (~10 ms), no network."""
     prompt = (prompt or "").strip()
     if not prompt:
         raise ValueError("Prompt is empty")
-    history = history or []
     timings: Dict[str, float] = {}
 
     t = time.perf_counter()
@@ -302,29 +303,150 @@ def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "
     timings["retrieve_ms"] = round((time.perf_counter() - t) * 1000, 1)
     used = [r for r in retrieved if r["used"]]
 
-    persona = BOT_PERSONAS[chosen]["description"]
-    t = time.perf_counter()
-    mode, error, used_model = "extractive", None, None
-    if llm_configured():
-        try:
-            (answer, used_model), mode = _generate(persona, injection, prompt, used, history), "llm"
-        except Exception as e:  # noqa: BLE001
-            error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
-            answer = _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
-    else:
-        answer = _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
-    timings["answer_ms"] = round((time.perf_counter() - t) * 1000, 1)
-
     return {
         "prompt": prompt,
         "safety": {"injection_detected": injection},
         "routing": {"threshold": threshold, "scores": routing, "chosen": chosen,
                     "chosen_name": BOT_PERSONAS[chosen]["name"], "chosen_by": chosen_by},
         "retrieval": {"top_k": top_k, "min_score": min_context_score, "hits": retrieved},
-        "answer": {"text": answer, "mode": mode, "model": used_model if mode == "llm" else None,
-                   "provider": llm_provider() if mode == "llm" else None,
-                   "sources": [{"n": i, "id": p["id"], "source": p["source"], "text": p["text"]}
-                               for i, p in enumerate(used, 1)],
-                   "error": error},
+        "sources": [{"n": i, "id": p["id"], "source": p["source"], "text": p["text"]} for i, p in enumerate(used, 1)],
         "timings": timings,
+        "_used": used,
     }
+
+
+def _answer(ctx: Dict, text: str, mode: str, model: Optional[str], error: Optional[str]) -> Dict:
+    return {"text": text, "mode": mode, "model": model if mode == "llm" else None,
+            "provider": llm_provider() if mode == "llm" else None, "sources": ctx["sources"], "error": error}
+
+
+def _public(ctx: Dict) -> Dict:
+    return {k: v for k, v in ctx.items() if not k.startswith("_") and k != "sources"}
+
+
+def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "auto",
+                 threshold: float = 0.30, top_k: int = 4, min_context_score: float = 0.20) -> Dict:
+    ctx = prepare(prompt, bot, threshold, top_k, min_context_score)
+    history = history or []
+    used, chosen = ctx["_used"], ctx["routing"]["chosen"]
+    persona = BOT_PERSONAS[chosen]["description"]
+    injection = ctx["safety"]["injection_detected"]
+
+    t = time.perf_counter()
+    mode, error, used_model = "extractive", None, None
+    if llm_configured():
+        try:
+            (answer, used_model), mode = _generate(persona, injection, ctx["prompt"], used, history), "llm"
+        except Exception as e:  # noqa: BLE001
+            error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
+            answer = _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
+    else:
+        answer = _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
+    ctx["timings"]["answer_ms"] = round((time.perf_counter() - t) * 1000, 1)
+    return {**_public(ctx), "answer": _answer(ctx, answer, mode, used_model, error)}
+
+
+# ── Streaming (the web UI) ────────────────────────────────────────────────────
+
+def _openrouter_stream(system: str, user: str, deadline: float):
+    """Stream an OpenRouter answer. Yields ("token", text) pieces, then ("model", id).
+    Raises LLMError before the first token on HTTP/API errors (retryable or not)."""
+    import httpx
+
+    models = llm_models()
+    remaining = max(1.0, deadline - time.monotonic())
+    body = {"model": models[0], **({"models": models} if len(models) > 1 else {}),
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "temperature": 0.2, "max_tokens": 400, "stream": True}
+    try:
+        with _http_client().stream("POST", OPENROUTER_URL, json=body,
+                                   timeout=httpx.Timeout(remaining, connect=min(5.0, remaining)),
+                                   headers={"Authorization": f"Bearer {_key('OPENROUTER_API_KEY')}",
+                                            "X-Title": "Cognitive Routing RAG"}) as r:
+            if r.status_code != 200:
+                raw = r.read().decode("utf-8", "replace")
+                try:
+                    msg = (json.loads(raw).get("error") or {}).get("message") or raw[:200]
+                except ValueError:
+                    msg = raw[:200]
+                raise LLMError(f"OpenRouter {r.status_code}: {msg}", retry=r.status_code in (408, 429) or r.status_code >= 500)
+            model_used, got = models[0], False
+            for line in r.iter_lines():
+                if time.monotonic() > deadline:
+                    raise LLMError("OpenRouter timed out mid-answer", retry=False)
+                if not line.startswith("data:"):
+                    continue          # SSE comments such as ": OPENROUTER PROCESSING"
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                if "error" in chunk:
+                    raise LLMError(f"OpenRouter: {(chunk['error'] or {}).get('message', 'stream error')}", retry=not got)
+                model_used = chunk.get("model") or model_used
+                piece = (((chunk.get("choices") or [{}])[0]).get("delta") or {}).get("content") or ""
+                if piece:
+                    got = True
+                    yield ("token", piece)
+            if not got:
+                raise LLMError("OpenRouter returned an empty answer", retry=False)
+            yield ("model", model_used)
+    except httpx.HTTPError as e:
+        raise LLMError(f"OpenRouter unreachable: {e}", retry=True)
+
+
+def stream_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "auto",
+                    threshold: float = 0.30, top_k: int = 4, min_context_score: float = 0.20):
+    """Events for the UI: one "trace" (stages 1-3, sent at once), then "token" pieces of the answer,
+    then "done" with the final answer and timings. Never raises after the trace: any LLM failure
+    ends in an extractive answer inside the same 8 s budget."""
+    ctx = prepare(prompt, bot, threshold, top_k, min_context_score)
+    history = history or []
+    used, chosen = ctx["_used"], ctx["routing"]["chosen"]
+    yield {"type": "trace", **_public(ctx), "sources": ctx["sources"],
+           "llm": {"configured": llm_configured(), "provider": llm_provider(), "model": llm_model_name()}}
+
+    t, started = time.perf_counter(), time.monotonic()
+    deadline = started + LLM_TOTAL_BUDGET_S
+    parts, model_used, error, first_token_ms = [], None, None, None
+    if llm_configured():
+        system = _system_prompt(BOT_PERSONAS[chosen]["description"], ctx["safety"]["injection_detected"])
+        user = _human_message(ctx["prompt"], used, history)
+        for attempt in range(3):
+            try:
+                if llm_provider() == "openrouter":
+                    for kind, val in _openrouter_stream(system, user, deadline):
+                        if kind == "token":
+                            if first_token_ms is None:
+                                first_token_ms = round((time.perf_counter() - t) * 1000, 1)
+                            parts.append(val)
+                            yield {"type": "token", "text": val}
+                        else:
+                            model_used = val
+                else:   # Groq: one piece (no streaming client here)
+                    text, model_used = _generate(BOT_PERSONAS[chosen]["description"], ctx["safety"]["injection_detected"],
+                                                 ctx["prompt"], used, history)
+                    first_token_ms = round((time.perf_counter() - t) * 1000, 1)
+                    parts.append(text)
+                    yield {"type": "token", "text": text}
+                error = None
+                break
+            except Exception as e:  # noqa: BLE001
+                error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
+                retry = isinstance(e, LLMError) and e.retry and not parts
+                delay = 0.5 * 2 ** attempt
+                if not retry or attempt == 2 or time.monotonic() + delay > deadline:
+                    break
+                time.sleep(delay)
+
+    text = "".join(parts).strip()
+    if text:
+        mode = "llm"
+    else:
+        mode, text = "extractive", _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
+    ctx["timings"]["answer_ms"] = round((time.perf_counter() - t) * 1000, 1)
+    if first_token_ms is not None:
+        ctx["timings"]["first_token_ms"] = first_token_ms
+    yield {"type": "done", "answer": _answer(ctx, text, mode, model_used, error), "timings": ctx["timings"]}

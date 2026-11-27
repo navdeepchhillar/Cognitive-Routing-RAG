@@ -88,6 +88,17 @@ Open **<http://127.0.0.1:8000>** in your browser.
 
 To stop the server press `Ctrl+C`. After changing `.env`, restart the server.
 
+### Voice and streaming
+
+- **🎤 Mic button** (next to Ask): speak your question; it is typed into the box and sent when you pause.
+  The answer is then **read aloud** automatically. Uses the browser's own speech recognition:
+  Chrome, Edge and Safari (not Firefox). Allow the microphone when the browser asks.
+- **🔊 on each answer**: read it aloud (click again to stop). **Speak answers** reads every answer.
+  No API key is needed for voice; it runs in the browser.
+- **Streaming**: the pipeline trace appears at once and the answer is written word by word
+  (`POST /api/ask/stream`, Server-Sent Events). Under each answer a timing bar shows
+  search time, time to the first word, total time and which model answered.
+
 ### Settings under the prompt box
 
 | Setting | What it does |
@@ -148,7 +159,7 @@ curl -X POST http://127.0.0.1:8000/api/ask \
   -d '{"prompt": "What did the Fed do with interest rates?", "top_k": 4}'
 ```
 
-`/api/ask` accepts `prompt`, `bot` (`auto`, `bot_a`, `bot_b`, `bot_c`), `threshold`, `top_k`,
+`/api/ask` (whole answer) and `/api/ask/stream` (Server-Sent Events: `trace`, `token`…, `done`) accept `prompt`, `bot` (`auto`, `bot_a`, `bot_b`, `bot_c`), `threshold`, `top_k`,
 `min_context_score`, and `history` (a list of `{"role": "user"|"bot", "text": …}`).
 It returns every stage: `safety`, `routing`, `retrieval`, `answer`, and `timings`.
 

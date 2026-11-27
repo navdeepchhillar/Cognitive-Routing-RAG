@@ -11,6 +11,7 @@ Endpoints
   POST /api/ask       run one prompt through the whole pipeline (see pipeline.py)
 """
 
+import json
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -29,7 +30,7 @@ from dotenv import load_dotenv
 load_dotenv()  # must run before pipeline reads GROQ_API_KEY / GROQ_MODEL
 
 from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.responses import FileResponse  # noqa: E402
+from fastapi.responses import FileResponse, StreamingResponse  # noqa: E402
 from fastapi.concurrency import run_in_threadpool  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -119,3 +120,23 @@ async def ask(req: AskRequest):
             req.threshold, req.top_k, req.min_context_score)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ask/stream")
+async def ask_stream(req: AskRequest):
+    """Server-Sent Events: "trace" (safety, routing, retrieval) at once, then "token" pieces of the
+    answer as the LLM writes them, then "done". The page shows the pipeline before the answer starts."""
+    events = pipeline.stream_pipeline(req.prompt, [t.model_dump() for t in req.history], req.bot,
+                                      req.threshold, req.top_k, req.min_context_score)
+    try:
+        first = await run_in_threadpool(next, events)   # runs stages 1-3; raises on an empty prompt
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def sse():
+        yield f"event: {first['type']}\ndata: {json.dumps(first)}\n\n"
+        for ev in events:
+            yield f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n"
+
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

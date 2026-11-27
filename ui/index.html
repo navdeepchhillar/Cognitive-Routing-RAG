@@ -75,6 +75,22 @@
   .err { color: var(--bad); font-size: 13px; margin-top: 8px; }
   .spinner { width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; vertical-align: -2px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .timing { margin-top: 8px; font: 12px/1.4 var(--mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+  .timing b { color: var(--text); font-weight: 600; }
+  .msgbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .iconbtn { background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-radius: 10px; width: 46px; min-width: 46px; height: 46px;
+             display: grid; place-items: center; cursor: pointer; padding: 0; }
+  .iconbtn:hover { border-color: var(--accent); }
+  .iconbtn svg { width: 20px; height: 20px; }
+  .iconbtn.small { width: 28px; min-width: 28px; height: 28px; border-radius: 8px; }
+  .iconbtn.small svg { width: 15px; height: 15px; }
+  .iconbtn.listening { border-color: var(--bad); color: var(--bad); animation: pulse 1.2s ease-in-out infinite; }
+  .iconbtn.speaking { border-color: var(--accent-2); color: var(--accent-2); }
+  .iconbtn[hidden] { display: none; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--bad) 25%, transparent); } }
+  .caret { display: inline-block; width: 7px; height: 1em; background: var(--accent); vertical-align: -2px; margin-left: 2px; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .voicehint { font-size: 12px; color: var(--muted); min-height: 16px; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; height: auto; } #chat, #trace { min-height: 360px; } .bar { grid-template-columns: 110px 1fr 52px; } }
 </style>
 </head>
@@ -106,6 +122,9 @@
       <div class="row">
         <label for="prompt" style="position:absolute;left:-9999px">Prompt</label>
         <textarea id="prompt" rows="1" placeholder="Type a prompt… (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button class="iconbtn" id="mic" type="button" aria-label="Ask by voice" title="Ask by voice">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/></svg>
+        </button>
         <button class="primary" id="send" type="submit" disabled>Loading…</button>
       </div>
       <div class="settings">
@@ -121,8 +140,10 @@
         <label title="Passages below this similarity are not given to the answer step">Context min
           <input type="range" id="minctx" min="0" max="0.6" step="0.05" value="0.20"><span id="ctxVal">0.20</span>
         </label>
+        <label title="Read every answer aloud"><input type="checkbox" id="autospeak"> Speak answers</label>
         <button class="linkbtn" type="button" id="clear">Clear chat</button>
       </div>
+      <div class="voicehint" id="voicehint" aria-live="polite"></div>
     </form>
   </section>
 
@@ -178,7 +199,7 @@ function addMessage(role, html, traceIndex) {
   if (traceIndex !== undefined) {
     div.dataset.trace = traceIndex;
     div.title = "Show how this answer was built";
-    div.addEventListener("click", (e) => { if (!e.target.closest("a")) showTrace(traceIndex); });
+    div.addEventListener("click", (e) => { if (!e.target.closest("a,button")) showTrace(traceIndex); });
   }
   $("#chat").appendChild(div);
   $("#chat").scrollTop = $("#chat").scrollHeight;
@@ -211,7 +232,7 @@ function showTrace(i) {
       <div class="meta">#${h.rank} · cosine ${h.score.toFixed(3)} · ${esc(h.source)} · ${esc(h.topic)} ${tag}</div>${esc(h.text)}</div>`;
   }).join("");
   const a = r.answer;
-  const modeBadge = a.mode === "llm" ? `<span class="badge good">LLM · ${a.provider === "openrouter" ? "OpenRouter" : "Groq"} · ${esc(a.model)}</span>` : `<span class="badge warn">Extractive (no LLM)</span>`;
+  const modeBadge = a.mode === "streaming" ? `<span class="badge good"><span class="spinner"></span> Writing the answer…</span>` : a.mode === "llm" ? `<span class="badge good">LLM · ${a.provider === "openrouter" ? "OpenRouter" : "Groq"} · ${esc(a.model)}</span>` : `<span class="badge warn">Extractive (no LLM)</span>`;
   $("#trace").innerHTML = `
     <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">1</span><h3>Safety check: prompt injection</h3><span class="t">${t.safety_ms} ms</span></header>
       <div class="body">${r.safety.injection_detected
@@ -221,7 +242,7 @@ function showTrace(i) {
       <div class="body">${routing}<div class="hint">Routed to <b>${esc(r.routing.chosen_name)}</b>: ${how}. The orange line is the threshold (${r.routing.threshold}).</div></div></div>
     <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">3</span><h3>Context retrieval: top-${r.retrieval.top_k} passages</h3><span class="t">${t.retrieve_ms} ms</span></header>
       <div class="body">${docs}<div class="hint">Passages with cosine ≥ ${r.retrieval.min_score} are passed to the answer step.</div></div></div>
-    <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">4</span><h3>Grounded answer</h3><span class="t">${t.answer_ms} ms</span></header>
+    <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">4</span><h3>Grounded answer</h3><span class="t">${t.answer_ms != null ? t.answer_ms + " ms" : ""}</span></header>
       <div class="body">${modeBadge}<div class="answer" style="margin-top:8px">${linkCitations(a.text)}</div>${a.error ? `<div class="err">${esc(a.error)}</div>` : ""}</div></div>`;
   $("#trace").scrollTop = 0;
 }
@@ -236,27 +257,148 @@ document.addEventListener("click", (e) => {
   if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1400); }
 });
 
-async function ask(prompt) {
+const SPEAKER = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>`;
+
+function shortModel(id) {
+  if (!id) return "";
+  const name = id.split("/").pop().replace(/:free$/, "").replace(/-/g, " ");
+  return name.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function timingBar(r, clientMs) {
+  const t = r.timings, a = r.answer;
+  const search = (t.safety_ms + t.embed_ms + t.route_ms + t.retrieve_ms).toFixed(0);
+  const s = (ms) => ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms";
+  const parts = [`⚡ Search <b>${search} ms</b>`];
+  if (clientMs.first != null) parts.push(`First word <b>${s(clientMs.first)}</b>`);
+  parts.push(`Total <b>${s(clientMs.total)}</b>`);
+  if (a.mode === "llm") {
+    const fallback = r.llm && a.model && a.model !== r.llm.model ? " (fallback)" : "";
+    parts.push(`Model <b>${esc(shortModel(a.model))}</b>${fallback}`);
+  } else parts.push(`<b>Quoted facts</b> (no LLM)`);
+  return parts.join(" · ");
+}
+
+function speakable(text) {
+  return text.replace(/\[\d+\]/g, "").replace(/^\([^)]*extractive mode\)\s*/, "").replace(/\s+/g, " ").trim();
+}
+
+let speakingBtn = null;
+function speak(text, btn) {
+  if (!("speechSynthesis" in window)) return;
+  const wasThis = speakingBtn === btn && speechSynthesis.speaking;
+  speechSynthesis.cancel();
+  speakingBtn?.classList.remove("speaking"); speakingBtn = null;
+  if (wasThis) return;                                   // second click = stop
+  const u = new SpeechSynthesisUtterance(speakable(text));
+  const voice = speechSynthesis.getVoices().find((v) => /^en(-|_)(IN|GB|US)/i.test(v.lang)) || speechSynthesis.getVoices().find((v) => /^en/i.test(v.lang));
+  if (voice) u.voice = voice;
+  u.rate = 1.02;
+  if (btn) { btn.classList.add("speaking"); speakingBtn = btn; }
+  u.onend = u.onerror = () => { btn?.classList.remove("speaking"); if (speakingBtn === btn) speakingBtn = null; };
+  speechSynthesis.speak(u);
+}
+
+async function ask(prompt, { fromVoice = false } = {}) {
   if (busy || !ready || !prompt.trim()) return;
   busy = true; setSendState();
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
   addMessage("user", esc(prompt));
-  const pending = addMessage("bot", `<span class="spinner"></span> Routing and retrieving…`);
+  const msg = addMessage("bot", `<div class="msgbar"><div class="who"><span class="spinner"></span> Routing and retrieving…</div></div><div class="body"></div><div class="timing"></div>`);
+  const body = msg.querySelector(".body"), who = msg.querySelector(".who"), timing = msg.querySelector(".timing");
+  const t0 = performance.now(); let tFirst = null, text = "", i = null, gotDone = false;
   try {
-    const res = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" },
+    const res = await fetch("/api/ask/stream", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt, bot: $("#bot").value, threshold: +$("#threshold").value,
         top_k: +$("#topk").value || 4, min_context_score: +$("#minctx").value, history: chatHistory.slice(-6) }) });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail ? JSON.stringify(data.detail) : res.statusText);
-    traces.push(data);
-    const i = traces.length - 1;
-    pending.remove();
-    addMessage("bot", `<div class="who">${esc(data.routing.chosen_name)}${data.safety.injection_detected ? " · injection blocked" : ""}</div>${linkCitations(data.answer.text)}`, i);
-    chatHistory.push({ role: "user", text: prompt }, { role: "bot", text: data.answer.text });
-    showTrace(i);
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.detail ? JSON.stringify(d.detail) : res.statusText); }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, cut); buf = buf.slice(cut + 2);
+        const line = block.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5));
+        if (ev.type === "trace") {
+          traces.push({ ...ev, answer: { text: "", mode: "streaming", sources: ev.sources, error: null } });
+          i = traces.length - 1; msg.dataset.trace = i; msg.title = "Show how this answer was built";
+          msg.addEventListener("click", (e) => { if (!e.target.closest("a,button")) showTrace(i); });
+          who.innerHTML = `${esc(ev.routing.chosen_name)}${ev.safety.injection_detected ? " · injection blocked" : ""}`;
+          body.innerHTML = `<span class="caret"></span>`;
+          showTrace(i);
+        } else if (ev.type === "token") {
+          if (tFirst === null) tFirst = performance.now() - t0;
+          text += ev.text;
+          body.innerHTML = linkCitations(text) + `<span class="caret"></span>`;
+          $("#chat").scrollTop = $("#chat").scrollHeight;
+        } else if (ev.type === "done") {
+          gotDone = true;
+          const r = traces[i]; r.answer = ev.answer; r.timings = ev.timings;
+          body.innerHTML = linkCitations(ev.answer.text);
+          timing.innerHTML = timingBar(r, { first: tFirst, total: performance.now() - t0 });
+          const btn = document.createElement("button");
+          btn.className = "iconbtn small"; btn.type = "button"; btn.innerHTML = SPEAKER;
+          btn.title = "Read this answer aloud"; btn.setAttribute("aria-label", "Read this answer aloud");
+          btn.hidden = !("speechSynthesis" in window);
+          btn.addEventListener("click", (e) => { e.stopPropagation(); speak(ev.answer.text, btn); });
+          msg.querySelector(".msgbar").appendChild(btn);
+          chatHistory.push({ role: "user", text: prompt }, { role: "bot", text: ev.answer.text });
+          showTrace(i);
+          if (fromVoice || $("#autospeak").checked) speak(ev.answer.text, btn);
+        }
+      }
+    }
+    if (!gotDone) throw new Error("the answer stream ended early");
   } catch (err) {
-    pending.innerHTML = `<span class="err">Request failed: ${esc(err.message)}</span>`;
+    body.innerHTML = (text ? linkCitations(text) : "") + `<div class="err">Request failed: ${esc(err.message)}</div>`;
+    if (who.querySelector(".spinner")) who.textContent = "Error";
   } finally { busy = false; setSendState(); $("#prompt").focus(); }
 }
+
+// ── Voice input (browser speech recognition: Chrome, Edge, Safari) ─────────
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false;
+function setVoiceHint(t) { $("#voicehint").textContent = t || ""; }
+if (!Recognition) {
+  $("#mic").hidden = true;
+} else {
+  $("#mic").addEventListener("click", () => {
+    if (listening) { rec.stop(); return; }
+    if (busy || !ready) return;
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+    rec = new Recognition();
+    rec.lang = navigator.language && navigator.language.startsWith("en") ? navigator.language : "en-IN";
+    rec.interimResults = true; rec.maxAlternatives = 1;
+    let finalText = "";
+    rec.onstart = () => { listening = true; $("#mic").classList.add("listening"); setVoiceHint("Listening… speak your question, then pause."); };
+    rec.onresult = (e) => {
+      let interim = ""; finalText = "";
+      for (const r of e.results) (r.isFinal ? (finalText += r[0].transcript) : (interim += r[0].transcript));
+      $("#prompt").value = (finalText + interim).trim();
+    };
+    rec.onerror = (e) => setVoiceHint(e.error === "not-allowed" ? "Microphone blocked: allow it in the browser's address bar." : e.error === "no-speech" ? "Didn't hear anything, try again." : "Voice error: " + e.error);
+    rec.onend = () => {
+      listening = false; $("#mic").classList.remove("listening");
+      const q = $("#prompt").value.trim();
+      if (q && finalText) { setVoiceHint(""); $("#prompt").value = ""; ask(q, { fromVoice: true }); }
+      else if (!$("#voicehint").textContent.startsWith("Mic") && !$("#voicehint").textContent.startsWith("Didn")) setVoiceHint("");
+    };
+    rec.start();
+  });
+}
+if (!("speechSynthesis" in window)) $("#autospeak").closest("label").hidden = true;
+try { $("#autospeak").checked = localStorage.getItem("rag-autospeak") === "1"; } catch {}
+$("#autospeak").addEventListener("change", (e) => { try { localStorage.setItem("rag-autospeak", e.target.checked ? "1" : "0"); } catch {} });
+
+// ── Short placeholder on phones (the long one was cut off) ─────────────────
+const narrow = window.matchMedia("(max-width: 600px)");
+function setPlaceholder() { $("#prompt").placeholder = narrow.matches ? "Ask a question…" : "Type a prompt… (Enter to send, Shift+Enter for a new line)"; }
+setPlaceholder(); narrow.addEventListener?.("change", setPlaceholder);
 
 $("#form").addEventListener("submit", (e) => {
   e.preventDefault();
