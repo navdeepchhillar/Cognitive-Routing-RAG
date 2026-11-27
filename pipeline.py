@@ -103,10 +103,20 @@ def llm_configured() -> bool:
     return llm_provider() != "none"
 
 
-def llm_model_name() -> str:
+def llm_models() -> List[str]:
+    """OpenRouter model ids in order of preference. OPENROUTER_MODEL may be a comma-separated list:
+    OpenRouter then falls back to the next model by itself, inside the same request, when one is
+    rate-limited or down (useful for free models, whose upstream capacity is often busy)."""
     if llm_provider() == "openrouter":
-        return os.getenv("OPENROUTER_MODEL", OPENROUTER_MODEL_DEFAULT).strip() or OPENROUTER_MODEL_DEFAULT
-    return os.getenv("GROQ_MODEL", GROQ_MODEL_DEFAULT)
+        raw = os.getenv("OPENROUTER_MODEL", OPENROUTER_MODEL_DEFAULT)
+        models = [m.strip() for m in raw.split(",") if m.strip()]
+        return models or [OPENROUTER_MODEL_DEFAULT]
+    return [os.getenv("GROQ_MODEL", GROQ_MODEL_DEFAULT)]
+
+
+def llm_model_name() -> str:
+    """The preferred model (first in the list)."""
+    return llm_models()[0]
 
 
 class LLMError(Exception):
@@ -128,16 +138,19 @@ def _http_client():
                         limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=60))
 
 
-def _openrouter_chat(system: str, user: str) -> str:
-    """OpenRouter's OpenAI-compatible chat API over plain HTTP (httpx ships with the Groq SDK)."""
+def _openrouter_chat(system: str, user: str) -> tuple:
+    """OpenRouter's OpenAI-compatible chat API over plain HTTP (httpx ships with the Groq SDK).
+    Returns (answer, model that actually answered)."""
     import httpx
 
+    models = llm_models()
     try:
         r = _http_client().post(OPENROUTER_URL, headers={
             "Authorization": f"Bearer {_key('OPENROUTER_API_KEY')}",
             "X-Title": "Cognitive Routing RAG",
         }, json={
-            "model": llm_model_name(),
+            "model": models[0],
+            **({"models": models} if len(models) > 1 else {}),   # OpenRouter's built-in fallback routing
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": 0.2,
             "max_tokens": 400,
@@ -154,7 +167,7 @@ def _openrouter_chat(system: str, user: str) -> str:
     content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     if not content.strip():
         raise LLMError("OpenRouter returned an empty answer", retry=True)
-    return content.strip()
+    return content.strip(), (data.get("model") or models[0])
 
 
 @lru_cache(maxsize=1)
@@ -230,14 +243,15 @@ def _extractive_answer(passages: List[Dict], bot_name: str) -> str:
     return f"({bot_name}, extractive mode) " + " ".join(lines)
 
 
-def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], history: List[Dict]) -> str:
+def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], history: List[Dict]) -> tuple:
+    """Returns (answer, model that answered)."""
     system, user = _system_prompt(persona, injection), _human_message(prompt, passages, history)
     if llm_provider() == "openrouter":
         call = lambda: _openrouter_chat(system, user)  # noqa: E731
     else:
         from langchain_core.messages import HumanMessage, SystemMessage
         llm = _get_answer_llm()
-        call = lambda: llm.invoke([SystemMessage(content=system), HumanMessage(content=user)]).content.strip()  # noqa: E731
+        call = lambda: (llm.invoke([SystemMessage(content=system), HumanMessage(content=user)]).content.strip(), llm_model_name())  # noqa: E731
     last, started = None, time.monotonic()
     for attempt in range(3):  # same retry-with-backoff idea as the phase modules
         try:
@@ -248,7 +262,7 @@ def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], 
                 break
         except Exception as e:  # noqa: BLE001 - network boundary
             last = e
-        delay = 1.0 * 2 ** attempt
+        delay = 0.5 * 2 ** attempt   # 0.5 s, then 1 s: short, so a busy model never feels like lag
         if attempt == 2 or time.monotonic() - started + delay > LLM_TOTAL_BUDGET_S:
             break   # out of tries or out of time: answer from the passages instead
         time.sleep(delay)
@@ -287,10 +301,10 @@ def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "
 
     persona = BOT_PERSONAS[chosen]["description"]
     t = time.perf_counter()
-    mode, error = "extractive", None
+    mode, error, used_model = "extractive", None, None
     if llm_configured():
         try:
-            answer, mode = _generate(persona, injection, prompt, used, history), "llm"
+            (answer, used_model), mode = _generate(persona, injection, prompt, used, history), "llm"
         except Exception as e:  # noqa: BLE001
             error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
             answer = _extractive_answer(used, BOT_PERSONAS[chosen]["name"])
@@ -304,7 +318,7 @@ def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "
         "routing": {"threshold": threshold, "scores": routing, "chosen": chosen,
                     "chosen_name": BOT_PERSONAS[chosen]["name"], "chosen_by": chosen_by},
         "retrieval": {"top_k": top_k, "min_score": min_context_score, "hits": retrieved},
-        "answer": {"text": answer, "mode": mode, "model": llm_model_name() if mode == "llm" else None,
+        "answer": {"text": answer, "mode": mode, "model": used_model if mode == "llm" else None,
                    "provider": llm_provider() if mode == "llm" else None,
                    "sources": [{"n": i, "id": p["id"], "source": p["source"], "text": p["text"]}
                                for i, p in enumerate(used, 1)],

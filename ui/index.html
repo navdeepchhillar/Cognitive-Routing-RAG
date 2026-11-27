@@ -156,7 +156,8 @@ async function loadStatus() {
       : h.embeddings_error ? `<span class="pill warn" title="${esc(h.embeddings_error)}">Embedding model failed</span>`
       : `<span class="pill"><span class="spinner"></span> Loading embedding model…</span>`);
     const provider = h.llm_provider === "openrouter" ? "OpenRouter" : "Groq";
-    pills.push(h.llm_configured ? `<span class="pill ok">LLM: ${provider} · ${esc(h.llm_model)}</span>`
+    const fb = (h.llm_fallbacks || []).length ? ` (+${h.llm_fallbacks.length} fallback${h.llm_fallbacks.length > 1 ? "s" : ""})` : "";
+    pills.push(h.llm_configured ? `<span class="pill ok" title="${esc([h.llm_model, ...(h.llm_fallbacks || [])].join(" → "))}">LLM: ${provider} · ${esc(h.llm_model)}${fb}</span>`
       : `<span class="pill warn" title="Add OPENROUTER_API_KEY or GROQ_API_KEY to .env and restart for generated answers">LLM off: extractive answers</span>`);
     pills.push(`<span class="pill">${h.knowledge_passages} passages</span>`);
     $("#status").innerHTML = pills.join("");

@@ -97,7 +97,7 @@ def health():
         _warm()
     return {"embeddings_ready": _state["ready"], "embeddings_error": _state["error"],
             "llm_configured": pipeline.llm_configured(), "llm_provider": pipeline.llm_provider(),
-            "llm_model": pipeline.llm_model_name(),
+            "llm_model": pipeline.llm_model_name(), "llm_fallbacks": pipeline.llm_models()[1:],
             "knowledge_passages": len(pipeline.KNOWLEDGE_BASE)}
 
 
