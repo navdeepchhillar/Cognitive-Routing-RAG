@@ -97,10 +97,23 @@ def test_network_error_retried_then_falls_back(warm, openrouter):
     assert "unreachable" in r["answer"]["error"]
 
 
-def test_empty_answer_is_an_error(warm, openrouter):
-    openrouter(ok("   "))
+def test_empty_answer_is_an_error_and_not_retried(warm, openrouter):
+    fake = openrouter(ok("   "))
     r = warm.run_pipeline("What did the Fed do with interest rates?")
     assert r["answer"]["mode"] == "extractive" and "empty answer" in r["answer"]["error"]
+    assert len(fake.requests) == 1          # retrying a model that answers empty only adds lag
+
+
+def test_llm_step_respects_time_budget(warm, openrouter, monkeypatch):
+    # every call is rate-limited; with the real 0.5 s / 1 s waits the budget must stop retries
+    monkeypatch.setattr(warm, "LLM_TOTAL_BUDGET_S", 1.2)
+    slept, real_monotonic = [], warm.time.monotonic
+    monkeypatch.setattr(warm.time, "sleep", lambda s: slept.append(s))           # no real waiting…
+    monkeypatch.setattr(warm.time, "monotonic", lambda: real_monotonic() + sum(slept))  # …but the clock moves
+    fake = openrouter((429, {"error": {"message": "Rate limited"}}))
+    r = warm.run_pipeline("What did the Fed do with interest rates?")
+    assert r["answer"]["mode"] == "extractive"
+    assert sum(slept) <= 1.2 and len(fake.requests) <= 2
 
 
 def test_non_json_error_body_is_handled(warm, monkeypatch, openrouter):

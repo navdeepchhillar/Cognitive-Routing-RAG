@@ -126,7 +126,8 @@ class LLMError(Exception):
         self.retry = retry
 
 
-LLM_TOTAL_BUDGET_S = 30.0   # never keep a user waiting longer than this, retries included
+LLM_TOTAL_BUDGET_S = float(os.getenv("LLM_TIMEOUT_S", "8"))   # hard cap on the LLM step, retries included;
+# past it the user gets the extractive answer at once (free models can stall for 10+ s)
 
 
 @lru_cache(maxsize=1)
@@ -138,14 +139,14 @@ def _http_client():
                         limits=httpx.Limits(max_keepalive_connections=10, keepalive_expiry=60))
 
 
-def _openrouter_chat(system: str, user: str) -> tuple:
+def _openrouter_chat(system: str, user: str, timeout_s: float = LLM_TOTAL_BUDGET_S) -> tuple:
     """OpenRouter's OpenAI-compatible chat API over plain HTTP (httpx ships with the Groq SDK).
     Returns (answer, model that actually answered)."""
     import httpx
 
     models = llm_models()
     try:
-        r = _http_client().post(OPENROUTER_URL, headers={
+        r = _http_client().post(OPENROUTER_URL, timeout=httpx.Timeout(max(1.0, timeout_s), connect=min(5.0, max(1.0, timeout_s))), headers={
             "Authorization": f"Bearer {_key('OPENROUTER_API_KEY')}",
             "X-Title": "Cognitive Routing RAG",
         }, json={
@@ -166,7 +167,8 @@ def _openrouter_chat(system: str, user: str) -> tuple:
         raise LLMError(f"OpenRouter {r.status_code}: {msg}", retry=r.status_code in (408, 429) or r.status_code >= 500)
     content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     if not content.strip():
-        raise LLMError("OpenRouter returned an empty answer", retry=True)
+        # e.g. a "thinking" model that spent its whole token budget reasoning: retrying repeats it
+        raise LLMError("OpenRouter returned an empty answer", retry=False)
     return content.strip(), (data.get("model") or models[0])
 
 
@@ -246,13 +248,14 @@ def _extractive_answer(passages: List[Dict], bot_name: str) -> str:
 def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], history: List[Dict]) -> tuple:
     """Returns (answer, model that answered)."""
     system, user = _system_prompt(persona, injection), _human_message(prompt, passages, history)
+    started = time.monotonic()
     if llm_provider() == "openrouter":
-        call = lambda: _openrouter_chat(system, user)  # noqa: E731
+        call = lambda: _openrouter_chat(system, user, LLM_TOTAL_BUDGET_S - (time.monotonic() - started))  # noqa: E731
     else:
         from langchain_core.messages import HumanMessage, SystemMessage
         llm = _get_answer_llm()
         call = lambda: (llm.invoke([SystemMessage(content=system), HumanMessage(content=user)]).content.strip(), llm_model_name())  # noqa: E731
-    last, started = None, time.monotonic()
+    last = None
     for attempt in range(3):  # same retry-with-backoff idea as the phase modules
         try:
             return call()
