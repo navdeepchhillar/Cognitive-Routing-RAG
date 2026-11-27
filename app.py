@@ -90,6 +90,11 @@ def index():
 @app.get("/api/health")
 def health():
     _ensure_warming()
+    if not _state["ready"] and not _state["error"]:
+        # Serverless hosts (Vercel) freeze background threads once a response is sent, so the
+        # warm-up thread may never finish there. Load in this request instead: single-flight and
+        # ~1 s with ONNX; on a normal server the startup thread has usually finished already.
+        _warm()
     return {"embeddings_ready": _state["ready"], "embeddings_error": _state["error"],
             "llm_configured": pipeline.llm_configured(), "llm_provider": pipeline.llm_provider(),
             "llm_model": pipeline.llm_model_name(),
