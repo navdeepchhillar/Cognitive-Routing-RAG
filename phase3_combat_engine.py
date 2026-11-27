@@ -16,14 +16,13 @@ import time
 from functools import lru_cache
 from typing import List, Dict
 
-from langchain_core.messages import SystemMessage, HumanMessage
 
 
 @lru_cache(maxsize=1)
 def _get_llm():
     from langchain_groq import ChatGroq
     return ChatGroq(
-        model="llama3-8b-8192",
+        model=os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),  # llama3-8b-8192 was retired by Groq
         temperature=0.8,
         api_key=os.getenv("GROQ_API_KEY"),
     )
@@ -124,6 +123,8 @@ def generate_defense_reply(
         f"[Latest Human Reply]: {human_reply}\n\n"
         "Now respond to the human's latest message, staying fully in character."
     )
+
+    from langchain_core.messages import SystemMessage, HumanMessage  # lazy: keeps _detect_injection import-light
 
     response = _invoke_with_retry([
         SystemMessage(content=system_prompt),

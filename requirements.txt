@@ -1,11 +1,24 @@
-langchain==0.2.16
+# Grid07 AI Assignment — Python dependencies (runtime; tests: requirements-dev.txt)
+# Install with: pip install -r requirements.txt
+# Sized for serverless (Vercel): no PyTorch. Embeddings run on ONNX Runtime.
+
+# ── Core LLM / LangChain stack ──────────────────────────────────────────────
 langchain-core==0.2.41
-langchain-groq==0.1.9          # swap for langchain-openai or langchain-ollama
+langchain-groq==0.1.9          # Groq LLM (CLI phases 2/3 and optional web-UI provider)
 langgraph==0.2.28
-sentence-transformers==3.1.1   # all-MiniLM-L6-v2 for persona embeddings
+httpx>=0.27,<1                 # OpenRouter calls from the web UI (already pulled in by groq)
+
+# ── Embeddings: all-MiniLM-L6-v2 on ONNX Runtime (model files in models/) ───
+onnxruntime==1.23.2
+tokenizers==0.22.2
+
+# ── Vector store ──────────────────────────────────────────────────────────────
 faiss-cpu==1.8.0.post1         # pure-CPU FAISS; use faiss-gpu on CUDA machines
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
 numpy==1.26.4
 python-dotenv==1.0.1           # loads .env file automatically
+
+# ── Web UI (app.py) ───────────────────────────────────────────────────────────
 fastapi==0.115.0
-uvicorn[standard]==0.30.6
-pydantic==2.9.2
+uvicorn==0.30.6

@@ -1,6 +1,6 @@
 # Grid07 — AI Cognitive Routing & RAG Assignment
 
-> **Stack:** Python 3.11 · LangChain / LangGraph · FAISS · sentence-transformers · Groq (Llama-3 8B)
+> **Stack:** Python 3.11 · LangChain / LangGraph · FAISS · all-MiniLM-L6-v2 on ONNX Runtime · OpenRouter (Grok) or Groq (Llama 3.1 8B)
 
 ---
 
@@ -17,22 +17,25 @@
 
 ---
 
-## Web UI — ask one question, get one best answer
+## Web UI — prompt → similarity search → grounded answer
 
-`app.py` + `static/` add a browser UI on top of the three phases: you type a
-query, and **all three engines run on it** (route → retrieve + draft → thread
-RAG + injection defense) and are fused by `engine_bus.py` into a single
-synthesized answer, with every engine's trace shown underneath.
+`app.py` + `pipeline.py` + `ui/index.html` add a browser UI on top of the three phases. One prompt goes
+through: **injection check** (Phase 3) → **persona routing** by FAISS cosine similarity (Phase 1) →
+**context retrieval**, a FAISS similarity search over the knowledge base → a **grounded answer** that cites
+the passages it used as [1], [2]. Every step is shown on screen with its scores and timings.
 
 ```bash
-python3 start.py     # creates .venv, installs deps, starts on :8000
+pip install -r requirements.txt
+uvicorn app:app --port 8000        # open http://127.0.0.1:8000
 ```
 
-(`./run_ui.sh` does the same; use `python3 start.py` if the shell script
-won't run. First run installs deps and downloads a ~90 MB embedding model —
-the page loads straight away and shows "warming up" until it's ready.)
+- Embeddings run on **ONNX Runtime** (`embedder.py`, model in `models/`): the same vectors as
+  sentence-transformers, no PyTorch, about 300 MB installed, ready in about a second, so it deploys to **Vercel**.
+- LLM answers come from **OpenRouter** (default `x-ai/grok-4.3`) or **Groq**. With no key it still answers
+  from the retrieved passages.
+- 64 automated tests: `pip install -r requirements-dev.txt && python -m pytest -q`.
 
-Full documentation: **[UI.md](UI.md)**.
+Full guide (setup, settings, API, Vercel deploy, troubleshooting): **[howtorun.md](howtorun.md)**.
 
 ---
 
@@ -128,14 +131,15 @@ LLMs weight `SystemMessage` content more heavily than `HumanMessage` content. By
 
 ```
 grid07-ai-assignment/
-├── app.py                    # FastAPI web server (UI + /api/ask)
-├── engine_bus.py             # Runs all engines on one query + synthesis
+├── app.py                    # FastAPI web server (UI + /api/*), Vercel entry point
+├── pipeline.py               # Prompt → safety → routing → retrieval → grounded answer
+├── embedder.py               # all-MiniLM-L6-v2 on ONNX Runtime (no PyTorch)
+├── models/all-MiniLM-L6-v2/  # model.onnx + tokenizer.json
 ├── engine_data.py            # Shared mock corpus + injection patterns
-├── static/                   # index.html · style.css · app.js
-├── start.py                  # One-command launcher (python3 start.py)
-├── run_ui.sh                 # Same thing, as a shell script
-├── smoke_test.py             # End-to-end engine check, no API key needed
-├── UI.md                     # Web UI documentation
+├── ui/index.html             # The interactive page
+├── tests/                    # 64 pytest tests
+├── howtorun.md               # How to run, test and deploy
+├── vercel.json               # Vercel function config
 ├── phase1_router.py          # Vector persona matching
 ├── phase2_content_engine.py  # LangGraph 3-node pipeline
 ├── phase3_combat_engine.py   # RAG combat + injection defense
