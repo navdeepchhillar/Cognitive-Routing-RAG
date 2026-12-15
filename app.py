@@ -1,124 +1,143 @@
 """
-app.py — Web UI for the Cognitive Routing & RAG engines
---------------------------------------------------------
-Ask one question, get one best answer, computed by running every engine in
-this repo (Phase 1 router → Phase 2 content engine → Phase 3 combat engine →
-synthesis) and fusing their outputs.
+app.py — web UI for the Cognitive Routing RAG project
+------------------------------------------------------
+Run:  uvicorn app:app --port 8000      then open http://127.0.0.1:8000
 
-Run:
-    uvicorn app:app --reload --port 8000
-    # or simply: python app.py
-Then open http://127.0.0.1:8000
+Endpoints
+  GET  /              the interactive page (ui/index.html)
+  GET  /api/health    is the embedding model loaded? is the LLM configured?
+  GET  /api/knowledge the passages the similarity search runs over
+  GET  /api/personas  the three bot personas
+  POST /api/ask       run one prompt through the whole pipeline (see pipeline.py)
 """
 
+import json
 import os
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Literal
 
-# MUST be set before torch / faiss are imported (engine_bus imports them
-# lazily, so here is early enough). faiss and torch each ship their own
-# OpenMP runtime; when the embedding model is used from a worker thread — as
-# it is on every request — the competing thread pools segfault the process on
-# macOS. Pinning OpenMP to one thread is the documented workaround and costs
-# nothing at this model size. setdefault, so a deliberate env value wins.
+# PyTorch (via sentence-transformers) and FAISS each ship their own OpenMP runtime; on macOS
+# (Intel especially) loading both inside a server process can crash it with no traceback.
+# These must be set before either library is imported.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+from typing import List, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 
-load_dotenv()
+load_dotenv()  # must run before pipeline reads GROQ_API_KEY / GROQ_MODEL
 
-import engine_bus  # noqa: E402  (after load_dotenv so the key is visible)
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi.responses import FileResponse, StreamingResponse  # noqa: E402
+from fastapi.concurrency import run_in_threadpool  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
 
-VERSION = "2.2"
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+import pipeline  # noqa: E402
+from phase1_router import BOT_PERSONAS  # noqa: E402
 
-app = FastAPI(title="Cognitive Routing & RAG — Multi-Engine Answer Bus",
-              version="1.0.0")
+UI_FILE = Path(__file__).parent / "ui" / "index.html"
+_state = {"ready": False, "error": None, "started": False}
+_start_lock = threading.Lock()
+
+
+def _warm():
+    try:
+        pipeline.warm_up()
+        _state["ready"] = True
+    except Exception as e:  # noqa: BLE001
+        _state["error"] = f"{type(e).__name__}: {e}"
+
+
+def _ensure_warming():
+    """Start loading the embedding model once, in the background, so the page opens at once.
+    Called at startup AND from /api/health: on serverless hosts the startup hook may not run
+    before the first request, and the UI waits for embeddings_ready before enabling Ask."""
+    with _start_lock:
+        if not _state["started"]:
+            _state["started"] = True
+            threading.Thread(target=_warm, daemon=True).start()
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    _ensure_warming()
+    yield
+
+
+app = FastAPI(title="Cognitive Routing RAG", lifespan=_lifespan)
+
+
+class Turn(BaseModel):
+    role: Literal["user", "bot"]
+    text: str = Field(max_length=4000)
 
 
 class AskRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=2000)
-    threshold: float = Field(engine_bus.DEFAULT_THRESHOLD, ge=-1.0, le=1.0)
-    mode: Literal["auto", "direct", "panel"] = "auto"
-    history: List[Dict[str, str]] = Field(default_factory=list, max_length=20)
+    prompt: str = Field(min_length=1, max_length=2000)
+    bot: str = "auto"
+    threshold: float = Field(0.30, ge=0.0, le=1.0)
+    top_k: int = Field(4, ge=1, le=10)
+    min_context_score: float = Field(0.20, ge=0.0, le=1.0)
+    history: List[Turn] = []
+    web: bool = True
 
 
-# Warm-up runs in the BACKGROUND, not blocking startup: on a first run the
-# embedding model is downloaded from HuggingFace (~90 MB), which took ~2
-# minutes on a clean machine. Blocking startup on that made the server look
-# dead — the page wouldn't load at all. Now the page serves immediately and
-# the UI shows a "warming up" state until the index is ready.
-WARM_STATE = {"state": "cold", "reason": []}
-
-
-@app.on_event("startup")
-async def _warm() -> None:
-    import asyncio
-
-    async def _run():
-        WARM_STATE["state"] = "warming"
-        print("[startup] warming the router… (first run downloads the "
-              "embedding model, ~90 MB — this can take a minute or two)")
-        result = await asyncio.get_event_loop().run_in_executor(None, engine_bus.warmup)
-        if result.get("warmed"):
-            WARM_STATE["state"] = "warm"
-            print("[startup] router warm — FAISS index ready.")
-        else:
-            WARM_STATE["state"] = "unavailable"
-            WARM_STATE["reason"] = result.get("reason", [])
-            print(f"[startup] router NOT warm: {'; '.join(WARM_STATE['reason'])}")
-
-    asyncio.ensure_future(_run())   # fire and forget — startup returns now
-
-
-@app.middleware("http")
-async def _no_cache(request, call_next):
-    resp = await call_next(request)
-    if not request.url.path.startswith("/api"):
-        resp.headers["Cache-Control"] = "no-store"
-    return resp
+@app.get("/")
+def index():
+    return FileResponse(UI_FILE)
 
 
 @app.get("/api/health")
 def health():
-    caps = engine_bus.capabilities()
-    return {"ok": True, "capabilities": caps,
-            "warm": WARM_STATE["state"], "version": VERSION,
-            "model": os.getenv("GROQ_MODEL", "llama3-8b-8192")}
+    _ensure_warming()
+    if not _state["ready"] and not _state["error"]:
+        # Serverless hosts (Vercel) freeze background threads once a response is sent, so the
+        # warm-up thread may never finish there. Load in this request instead: single-flight and
+        # ~1 s with ONNX; on a normal server the startup thread has usually finished already.
+        _warm()
+    return {"embeddings_ready": _state["ready"], "embeddings_error": _state["error"],
+            "llm_configured": pipeline.llm_configured(), "llm_provider": pipeline.llm_provider(),
+            "llm_model": pipeline.llm_model_name(), "llm_fallbacks": pipeline.llm_models()[1:],
+            "knowledge_passages": len(pipeline.KNOWLEDGE_BASE), "web_search": pipeline.web_enabled()}
+
+
+@app.get("/api/knowledge")
+def knowledge():
+    return {"passages": pipeline.KNOWLEDGE_BASE}
 
 
 @app.get("/api/personas")
 def personas():
-    from phase1_router import BOT_PERSONAS
     return {"personas": [{"bot_id": k, **v} for k, v in BOT_PERSONAS.items()]}
 
 
 @app.post("/api/ask")
 async def ask(req: AskRequest):
     try:
-        return await engine_bus.answer_query(req.query, req.threshold, req.mode, req.history)
+        return await run_in_threadpool(
+            pipeline.run_pipeline, req.prompt, [t.model_dump() for t in req.history], req.bot,
+            req.threshold, req.top_k, req.min_context_score, req.web)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse(status_code=500,
-                            content={"detail": f"{e.__class__.__name__}: {e}"})
 
 
-@app.get("/")
-def index():
-    return FileResponse(STATIC_DIR / "index.html")
+@app.post("/api/ask/stream")
+async def ask_stream(req: AskRequest):
+    """Server-Sent Events: "trace" (safety, routing, retrieval) at once, then "token" pieces of the
+    answer as the LLM writes them, then "done". The page shows the pipeline before the answer starts."""
+    events = pipeline.stream_pipeline(req.prompt, [t.model_dump() for t in req.history], req.bot,
+                                      req.threshold, req.top_k, req.min_context_score, req.web)
+    try:
+        first = await run_in_threadpool(next, events)   # runs stages 1-3; raises on an empty prompt
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
+    def sse():
+        yield f"event: {first['type']}\ndata: {json.dumps(first)}\n\n"
+        for ev in events:
+            yield f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n"
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1",
-                port=int(os.getenv("PORT", "8000")), reload=False)
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
