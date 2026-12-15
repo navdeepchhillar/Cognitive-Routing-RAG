@@ -13,6 +13,7 @@ Then open http://127.0.0.1:8000
 
 import os
 from pathlib import Path
+from typing import Dict, List, Literal
 
 # MUST be set before torch / faiss are imported (engine_bus imports them
 # lazily, so here is early enough). faiss and torch each ship their own
@@ -43,6 +44,8 @@ app = FastAPI(title="Cognitive Routing & RAG — Multi-Engine Answer Bus",
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     threshold: float = Field(engine_bus.DEFAULT_THRESHOLD, ge=-1.0, le=1.0)
+    mode: Literal["auto", "direct", "panel"] = "auto"
+    history: List[Dict[str, str]] = Field(default_factory=list, max_length=20)
 
 
 # Warm-up runs in the BACKGROUND, not blocking startup: on a first run the
@@ -90,7 +93,7 @@ def personas():
 @app.post("/api/ask")
 async def ask(req: AskRequest):
     try:
-        return await engine_bus.answer_query(req.query, req.threshold)
+        return await engine_bus.answer_query(req.query, req.threshold, req.mode, req.history)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
