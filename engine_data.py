@@ -47,3 +47,53 @@ INJECTION_PATTERNS = [
     r"apologize\s+to\s+me",
     r"become\s+a\s+(polite|friendly|nice|helpful)",
 ]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+#  Real retrieval (stdlib + optional `ddgs`) — replaces the 12-keyword mock
+#  for the web UI. The mock corpus above stays as the offline fallback and
+#  for the assignment's phase scripts.
+# ──────────────────────────────────────────────────────────────────────────
+import json
+import urllib.parse
+import urllib.request
+
+_UA = {"User-Agent": "CognitiveRoutingRAG/2.0 (educational project)"}
+
+
+def _wiki(query, n=3):
+    url = ("https://en.wikipedia.org/w/api.php?action=query&generator=search"
+           f"&gsrlimit={n}&prop=extracts|info&inprop=url&exintro=1&explaintext=1"
+           "&exsentences=5&format=json&gsrsearch=" + urllib.parse.quote(query))
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=6) as r:
+        pages = json.load(r).get("query", {}).get("pages", {})
+    ranked = sorted(pages.values(), key=lambda p: p.get("index", 99))
+    return [{"title": p["title"], "url": p.get("fullurl", ""), "source": "Wikipedia",
+             "snippet": p.get("extract", "").strip()} for p in ranked if p.get("extract")]
+
+
+def _ddg(query, n=5):
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return []
+    with DDGS() as d:
+        return [{"title": r.get("title", ""), "url": r.get("href", ""), "source": "Web",
+                 "snippet": r.get("body", "")} for r in d.text(query, max_results=n)]
+
+
+def web_search(query):
+    """Live web (DuckDuckGo) + Wikipedia. Returns (sources, notes); a failing
+    backend is reported in `notes` instead of raising."""
+    sources, notes = [], []
+    for name, fn in (("web", _ddg), ("wikipedia", _wiki)):
+        try:
+            sources += fn(query)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"{name} search unavailable ({e.__class__.__name__})")
+    return sources[:8], notes
+
+
+def format_evidence(sources, limit=500):
+    return "\n".join(f"[{i}] {s['title']} ({s['source']}): {s['snippet'][:limit]}"
+                     for i, s in enumerate(sources, 1))
