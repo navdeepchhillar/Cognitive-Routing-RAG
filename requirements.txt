@@ -1,0 +1,12 @@
+langchain==0.2.16
+langchain-core==0.2.41
+langchain-groq==0.1.9          # swap for langchain-openai or langchain-ollama
+langgraph==0.2.28
+sentence-transformers==3.1.1   # all-MiniLM-L6-v2 for persona embeddings
+faiss-cpu==1.8.0.post1         # pure-CPU FAISS; use faiss-gpu on CUDA machines
+numpy==1.26.4
+python-dotenv==1.0.1           # loads .env file automatically
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+ddgs>=9.0                      # optional: live web search (Wikipedia works without it)
