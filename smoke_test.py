@@ -20,6 +20,8 @@ import sys      # noqa: E402
 
 import engine_bus                  # noqa: E402
 import phase2_content_engine as p2  # noqa: E402
+import engine_data  # noqa: E402
+engine_data.web_search = lambda q: ([], [])   # keep the smoke test offline/deterministic
 
 FAILURES = []
 
