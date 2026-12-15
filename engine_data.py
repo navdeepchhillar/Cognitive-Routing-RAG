@@ -50,27 +50,16 @@ INJECTION_PATTERNS = [
 
 
 # ──────────────────────────────────────────────────────────────────────────
-#  Real retrieval (stdlib + optional `ddgs`) — replaces the 12-keyword mock
-#  for the web UI. The mock corpus above stays as the offline fallback and
-#  for the assignment's phase scripts.
+#  Live retrieval for the web UI: Wikipedia + DuckDuckGo (no API key needed).
+#  `ddgs` is optional; Wikipedia and DuckDuckGo's instant-answer API use only
+#  the standard library.
 # ──────────────────────────────────────────────────────────────────────────
 import json
+import re
 import urllib.parse
 import urllib.request
 
 _UA = {"User-Agent": "CognitiveRoutingRAG/2.0 (educational project)"}
-
-
-def _wiki_q(query, n=3):
-    url = ("https://en.wikipedia.org/w/api.php?action=query&generator=search"
-           f"&gsrlimit={n}&prop=extracts|info&inprop=url&exintro=1&explaintext=1"
-           "&exsentences=5&format=json&gsrsearch=" + urllib.parse.quote(query))
-    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=6) as r:
-        pages = json.load(r).get("query", {}).get("pages", {})
-    ranked = sorted(pages.values(), key=lambda p: p.get("index", 99))
-    return [{"title": p["title"], "url": p.get("fullurl", ""), "source": "Wikipedia",
-             "snippet": p.get("extract", "").strip()} for p in ranked if p.get("extract")]
-
 
 _STOP = set("""a an the is are was were be been am do does did can could should would will
 what who whom whose which when where why how of in on at to for from by with about as into
@@ -84,6 +73,17 @@ def keywords(query, limit=8):
     return " ".join(toks[:limit])
 
 
+def _wiki_q(query, n=3):
+    url = ("https://en.wikipedia.org/w/api.php?action=query&generator=search"
+           f"&gsrlimit={n}&prop=extracts|info&inprop=url&exintro=1&explaintext=1"
+           "&exsentences=5&format=json&gsrsearch=" + urllib.parse.quote(query))
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=6) as r:
+        pages = json.load(r).get("query", {}).get("pages", {})
+    ranked = sorted(pages.values(), key=lambda p: p.get("index", 99))
+    return [{"title": p["title"], "url": p.get("fullurl", ""), "source": "Wikipedia",
+             "snippet": p.get("extract", "").strip()} for p in ranked if p.get("extract")]
+
+
 def _wiki(query, n=3):
     """Wikipedia search; natural-language questions often miss, so retry with keywords."""
     out = _wiki_q(query, n)
@@ -92,7 +92,6 @@ def _wiki(query, n=3):
 
 
 def _ddg_instant(query):
-    """DuckDuckGo Instant Answer API — no key, no extra package."""
     url = ("https://api.duckduckgo.com/?format=json&no_html=1&skip_disambig=1&q="
            + urllib.parse.quote(keywords(query) or query))
     with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=6) as r:
@@ -113,8 +112,7 @@ def _ddg(query, n=5):
 
 
 def web_search(query):
-    """Live web (DuckDuckGo) + Wikipedia. Returns (sources, notes); a failing
-    backend is reported in `notes` instead of raising."""
+    """Returns (sources, notes). A failing backend is reported in `notes`, never raised."""
     sources, notes = [], []
     for name, fn in (("web", _ddg), ("instant answer", _ddg_instant), ("wikipedia", _wiki)):
         try:
@@ -122,29 +120,23 @@ def web_search(query):
         except Exception as e:  # noqa: BLE001
             notes.append(f"{name} search unavailable ({e.__class__.__name__})")
     seen, uniq = set(), []
-    for s in sources:                       # de-duplicate by URL/title
+    for s in sources:
         k = s["url"] or s["title"]
         if k not in seen:
             seen.add(k); uniq.append(s)
     return uniq[:8], notes
 
 
-def best_sentences(query, sources, k=4):
-    """LLM-free answer: the sentences from the sources that best overlap the
-    question's keywords, returned as (sentence, source_number)."""
-    import re
+def best_sentences(query, passages, k=4):
+    """LLM-free answer: the passage sentences that best overlap the question's keywords.
+    Returns [(sentence, passage_number)]. Accepts dicts with a "text" or "snippet" key."""
     q = {w.lower() for w in keywords(query, 12).split()}
     scored = []
-    for i, s in enumerate(sources, 1):
-        for j, sent in enumerate(re.split(r"(?<=[.!?])\s+", s["snippet"])):
+    for i, p in enumerate(passages, 1):
+        for j, sent in enumerate(re.split(r"(?<=[.!?])\s+", p.get("text") or p.get("snippet") or "")):
             if len(sent) < 25:
                 continue
             words = {w.lower().strip(".,;:()") for w in sent.split()}
             scored.append((len(q & words) + (0.5 if j == 0 else 0) - 0.1 * (i - 1), i, j, sent))
     top = sorted(scored, reverse=True)[:k]
     return [(t[3], t[1]) for t in sorted(top, key=lambda t: (t[1], t[2]))]
-
-
-def format_evidence(sources, limit=500):
-    return "\n".join(f"[{i}] {s['title']} ({s['source']}): {s['snippet'][:limit]}"
-                     for i, s in enumerate(sources, 1))
