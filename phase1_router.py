@@ -11,8 +11,8 @@ Optimizations vs. v1:
     instead of one encode() per post.
 """
 
+import threading
 from typing import List, Tuple, Dict
-from functools import lru_cache
 
 BOT_PERSONAS = {
     "bot_a": {
@@ -42,19 +42,35 @@ _bot_ids: List[str] = list(BOT_PERSONAS.keys())
 _persona_texts: List[str] = [BOT_PERSONAS[bid]["description"] for bid in _bot_ids]
 
 
-@lru_cache(maxsize=1)
+_index_lock = threading.Lock()
+_index_cache = None
+
+
 def _get_index():
     """
     Lazily build the embedding model + FAISS index on first use, and cache
     it for the lifetime of the process. Nothing in this module runs at
     import time, so importing phase1_router (e.g. from main.py) is free
     until routing is actually requested.
-    """
-    import faiss
-    from sentence_transformers import SentenceTransformer
 
-    print("[Phase 1] Loading embedding model (all-MiniLM-L6-v2)…")
-    model = SentenceTransformer("all-MiniLM-L6-v2")
+    Single-flight: when several threads (web requests) arrive before the
+    model is loaded, exactly one loads it and the others wait. lru_cache
+    alone let every caller load its own copy (4 loads, 27 s answers).
+    """
+    global _index_cache
+    if _index_cache is None:
+        with _index_lock:
+            if _index_cache is None:
+                _index_cache = _build_index()
+    return _index_cache
+
+
+def _build_index():
+    import faiss
+    from embedder import OnnxEmbedder   # all-MiniLM-L6-v2 on ONNX Runtime (no PyTorch)
+
+    print("[Phase 1] Loading embedding model (all-MiniLM-L6-v2, ONNX)…")
+    model = OnnxEmbedder()
 
     persona_embeddings = model.encode(
         _persona_texts, normalize_embeddings=True, show_progress_bar=False

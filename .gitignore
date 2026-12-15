@@ -1,4 +1,13 @@
+# secrets: never commit real keys
 .env
+
+# local environments and caches
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.vercel/
+.DS_Store
+
+# local QA artifacts
+.gstack/

@@ -44,7 +44,7 @@ def _get_llm():
     """Lazily construct the LLM client. Cached for the process lifetime."""
     from langchain_groq import ChatGroq   # swap for ChatOpenAI if preferred
     return ChatGroq(
-        model="llama3-8b-8192",
+        model=os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),  # llama3-8b-8192 was retired by Groq
         temperature=0.7,
         api_key=os.getenv("GROQ_API_KEY"),
     )
