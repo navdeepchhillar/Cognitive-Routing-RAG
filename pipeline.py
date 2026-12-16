@@ -96,12 +96,12 @@ def _get_kb_index():
 
 
 def _build_kb_index():
-    from vindex import flat_ip_index
+    import faiss
 
     model, _ = _get_index()
     vecs = model.encode([d["text"] for d in KNOWLEDGE_BASE], normalize_embeddings=True,
                         show_progress_bar=False).astype("float32")
-    index = flat_ip_index(vecs.shape[1])
+    index = faiss.IndexFlatIP(vecs.shape[1])
     index.add(vecs)
     return index
 
