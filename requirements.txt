@@ -13,7 +13,6 @@ onnxruntime==1.23.2
 tokenizers==0.22.2
 
 # ── Vector store ──────────────────────────────────────────────────────────────
-faiss-cpu==1.8.0.post1         # pure-CPU FAISS; use faiss-gpu on CUDA machines
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
 numpy==1.26.4
@@ -23,5 +22,7 @@ python-dotenv==1.0.1           # loads .env file automatically
 fastapi==0.115.0
 uvicorn==0.30.6
 
-# ── Optional: richer live web search (Wikipedia + DuckDuckGo instant answers work without it) ──
-ddgs>=9.0
+# Kept OUT of this file on purpose: Vercel bundles everything here and has a 500 MB limit.
+#   faiss-cpu (111 MB) is optional; vindex.py falls back to an exact NumPy search.
+#   ddgs      (29 MB)  is optional; Wikipedia + DuckDuckGo instant answers need no package.
+# Install them locally with:  pip install -r requirements-dev.txt
