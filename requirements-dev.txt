@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest==8.3.3
+
+# Optional extras (not deployed to Vercel: size limit)
+faiss-cpu==1.8.0.post1   # real FAISS index; otherwise vindex.py uses NumPy
+ddgs>=9.0                # DuckDuckGo text search on top of Wikipedia
