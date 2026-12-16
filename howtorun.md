@@ -256,6 +256,8 @@ Cold start (new instance): ~1 s to import + ~0.8 s to load the model; warm answe
   closest persona (choose it manually in the Persona dropdown too). It cites sources and marks anything
   from general knowledge as "Not from the sources:".
 - **No LLM key / LLM failure**: you get the most relevant sentences from the sources, cited.
-- `ddgs` (in `requirements.txt`) is optional: it adds DuckDuckGo text search. Without it, Wikipedia and
-  DuckDuckGo instant answers (standard library only) still work. On Vercel it adds about 29 MB; delete the
-  `ddgs` line if the bundle gets too large.
+- `ddgs` is optional (`pip install ddgs`, listed in `requirements-dev.txt`): it adds DuckDuckGo text search.
+  Without it, Wikipedia and DuckDuckGo instant answers (standard library only) still work. It is not in
+  `requirements.txt` because Vercel's bundle limit is 500 MB.
+- **Vercel size:** `faiss-cpu` (111 MB) is also optional. `vindex.py` uses FAISS if installed, otherwise an
+  exact NumPy search (identical results for 3 personas / 15 passages). Bundle is ~370 MB instead of ~510 MB.
