@@ -66,7 +66,7 @@ def _get_index():
 
 
 def _build_index():
-    import faiss
+    from vindex import backend_name, flat_ip_index
     from embedder import OnnxEmbedder   # all-MiniLM-L6-v2 on ONNX Runtime (no PyTorch)
 
     print("[Phase 1] Loading embedding model (all-MiniLM-L6-v2, ONNX)…")
@@ -77,9 +77,9 @@ def _build_index():
     ).astype("float32")
 
     dim = persona_embeddings.shape[1]
-    index = faiss.IndexFlatIP(dim)
+    index = flat_ip_index(dim)
     index.add(persona_embeddings)
-    print(f"[Phase 1] FAISS index built — {index.ntotal} persona vectors stored.\n")
+    print(f"[Phase 1] {backend_name()} index built — {index.ntotal} persona vectors stored.\n")
     return model, index
 
 
