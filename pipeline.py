@@ -117,28 +117,42 @@ def _key(name: str) -> str:
     return "" if not key or key.startswith("your_") else key
 
 
+def llm_providers() -> List[str]:
+    """Configured providers, in the order they are tried. Default: OpenRouter, then Groq. Set
+    LLM_PROVIDER=groq (or openrouter) to put that one first. The others stay as automatic fallbacks,
+    so a rate-limited provider (HTTP 429) no longer leaves you without an LLM answer."""
+    have = [p for p, k in (("openrouter", "OPENROUTER_API_KEY"), ("groq", "GROQ_API_KEY")) if _key(k)]
+    pref = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if pref in have:
+        have.remove(pref)
+        have.insert(0, pref)
+    return have
+
+
 def llm_provider() -> str:
-    """Which LLM answers: OpenRouter (e.g. Grok) if its key is set, else Groq, else none."""
-    if _key("OPENROUTER_API_KEY"):
-        return "openrouter"
-    if _key("GROQ_API_KEY"):
-        return "groq"
-    return "none"
+    """The preferred provider (first in the list), or "none"."""
+    p = llm_providers()
+    return p[0] if p else "none"
 
 
 def llm_configured() -> bool:
     return llm_provider() != "none"
 
 
+def _openrouter_models() -> List[str]:
+    raw = os.getenv("OPENROUTER_MODEL", OPENROUTER_MODEL_DEFAULT)
+    return [m.strip() for m in raw.split(",") if m.strip()] or [OPENROUTER_MODEL_DEFAULT]
+
+
+def _groq_model() -> str:
+    return os.getenv("GROQ_MODEL", GROQ_MODEL_DEFAULT)
+
+
 def llm_models() -> List[str]:
     """OpenRouter model ids in order of preference. OPENROUTER_MODEL may be a comma-separated list:
     OpenRouter then falls back to the next model by itself, inside the same request, when one is
     rate-limited or down (useful for free models, whose upstream capacity is often busy)."""
-    if llm_provider() == "openrouter":
-        raw = os.getenv("OPENROUTER_MODEL", OPENROUTER_MODEL_DEFAULT)
-        models = [m.strip() for m in raw.split(",") if m.strip()]
-        return models or [OPENROUTER_MODEL_DEFAULT]
-    return [os.getenv("GROQ_MODEL", GROQ_MODEL_DEFAULT)]
+    return _openrouter_models() if llm_provider() == "openrouter" else [_groq_model()]
 
 
 def llm_model_name() -> str:
@@ -171,7 +185,7 @@ def _openrouter_chat(system: str, user: str, timeout_s: float = LLM_TOTAL_BUDGET
     Returns (answer, model that actually answered)."""
     import httpx
 
-    models = llm_models()
+    models = _openrouter_models()
     try:
         r = _http_client().post(OPENROUTER_URL, timeout=httpx.Timeout(max(1.0, timeout_s), connect=min(5.0, max(1.0, timeout_s))), headers={
             "Authorization": f"Bearer {_key('OPENROUTER_API_KEY')}",
@@ -203,7 +217,7 @@ def _openrouter_chat(system: str, user: str, timeout_s: float = LLM_TOTAL_BUDGET
 def _get_answer_llm():
     from langchain_groq import ChatGroq
     # Low temperature: this stage is about accuracy, not creative posting.
-    return ChatGroq(model=llm_model_name(), temperature=0.2, api_key=os.getenv("GROQ_API_KEY"))
+    return ChatGroq(model=_groq_model(), temperature=0.2, api_key=os.getenv("GROQ_API_KEY"))
 
 
 # ── Stages ───────────────────────────────────────────────────────────────────
@@ -292,32 +306,42 @@ def _extractive_answer(passages: List[Dict], bot_name: str, prompt: Optional[str
     return f"({bot_name}, extractive mode) " + " ".join(lines)
 
 
+def _generate_any(persona: str, injection: bool, prompt: str, passages: List[Dict], history: List[Dict],
+                  general: bool = False, providers: Optional[List[str]] = None) -> tuple:
+    """Returns (answer, model, provider). Tries each configured provider in order: if one fails (e.g.
+    OpenRouter 429), the next answers. Only the last provider gets retries, so failover is quick."""
+    system, user = _system_prompt(persona, injection, general), _human_message(prompt, passages, history)
+    started = time.monotonic()
+    providers = providers or llm_providers()
+    last = None
+    for pi, prov in enumerate(providers):
+        if prov == "openrouter":
+            call = lambda: _openrouter_chat(system, user, LLM_TOTAL_BUDGET_S - (time.monotonic() - started)) + ("openrouter",)  # noqa: E731
+        else:
+            from langchain_core.messages import HumanMessage, SystemMessage
+            llm = _get_answer_llm()
+            call = lambda: (llm.invoke([SystemMessage(content=system), HumanMessage(content=user)]).content.strip(), _groq_model(), "groq")  # noqa: E731
+        for attempt in range(3 if pi == len(providers) - 1 else 1):
+            try:
+                return call()
+            except LLMError as e:
+                last = e
+                if not e.retry:   # wrong key, unknown model, no credits: retrying won't help
+                    break
+            except Exception as e:  # noqa: BLE001 - network boundary
+                last = e
+            delay = 0.5 * 2 ** attempt   # 0.5 s, then 1 s: short, so a busy model never feels like lag
+            if attempt == 2 or time.monotonic() - started + delay > LLM_TOTAL_BUDGET_S:
+                break
+            time.sleep(delay)
+    raise last
+
+
 def _generate(persona: str, injection: bool, prompt: str, passages: List[Dict], history: List[Dict],
               general: bool = False) -> tuple:
     """Returns (answer, model that answered)."""
-    system, user = _system_prompt(persona, injection, general), _human_message(prompt, passages, history)
-    started = time.monotonic()
-    if llm_provider() == "openrouter":
-        call = lambda: _openrouter_chat(system, user, LLM_TOTAL_BUDGET_S - (time.monotonic() - started))  # noqa: E731
-    else:
-        from langchain_core.messages import HumanMessage, SystemMessage
-        llm = _get_answer_llm()
-        call = lambda: (llm.invoke([SystemMessage(content=system), HumanMessage(content=user)]).content.strip(), llm_model_name())  # noqa: E731
-    last = None
-    for attempt in range(3):  # same retry-with-backoff idea as the phase modules
-        try:
-            return call()
-        except LLMError as e:
-            last = e
-            if not e.retry:   # wrong key, unknown model, no credits: retrying won't help
-                break
-        except Exception as e:  # noqa: BLE001 - network boundary
-            last = e
-        delay = 0.5 * 2 ** attempt   # 0.5 s, then 1 s: short, so a busy model never feels like lag
-        if attempt == 2 or time.monotonic() - started + delay > LLM_TOTAL_BUDGET_S:
-            break   # out of tries or out of time: answer from the passages instead
-        time.sleep(delay)
-    raise last
+    answer, model, _ = _generate_any(persona, injection, prompt, passages, history, general)
+    return answer, model
 
 
 def prepare(prompt: str, bot: str = "auto", threshold: float = 0.30, top_k: int = 4,
@@ -382,9 +406,10 @@ def prepare(prompt: str, bot: str = "auto", threshold: float = 0.30, top_k: int 
     }
 
 
-def _answer(ctx: Dict, text: str, mode: str, model: Optional[str], error: Optional[str]) -> Dict:
+def _answer(ctx: Dict, text: str, mode: str, model: Optional[str], error: Optional[str],
+            provider: Optional[str] = None) -> Dict:
     return {"text": text, "mode": mode, "model": model if mode == "llm" else None,
-            "provider": llm_provider() if mode == "llm" else None, "sources": ctx["sources"], "error": error}
+            "provider": (provider or llm_provider()) if mode == "llm" else None, "sources": ctx["sources"], "error": error}
 
 
 def _public(ctx: Dict) -> Dict:
@@ -400,17 +425,17 @@ def run_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str = "
     injection = ctx["safety"]["injection_detected"]
 
     t = time.perf_counter()
-    mode, error, used_model = "extractive", None, None
+    mode, error, used_model, used_provider = "extractive", None, None, None
     if llm_configured():
         try:
-            (answer, used_model), mode = _generate(persona, injection, ctx["prompt"], used, history, chosen == "neutral"), "llm"
+            (answer, used_model, used_provider), mode = _generate_any(persona, injection, ctx["prompt"], used, history, chosen == "neutral"), "llm"
         except Exception as e:  # noqa: BLE001
             error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
             answer = _extractive_answer(used, _persona(chosen)["name"], ctx["prompt"])
     else:
         answer = _extractive_answer(used, _persona(chosen)["name"], ctx["prompt"])
     ctx["timings"]["answer_ms"] = round((time.perf_counter() - t) * 1000, 1)
-    return {**_public(ctx), "answer": _answer(ctx, answer, mode, used_model, error)}
+    return {**_public(ctx), "answer": _answer(ctx, answer, mode, used_model, error, used_provider)}
 
 
 # ── Streaming (the web UI) ────────────────────────────────────────────────────
@@ -420,7 +445,7 @@ def _openrouter_stream(system: str, user: str, deadline: float):
     Raises LLMError before the first token on HTTP/API errors (retryable or not)."""
     import httpx
 
-    models = llm_models()
+    models = _openrouter_models()
     remaining = max(1.0, deadline - time.monotonic())
     body = {"model": models[0], **({"models": models} if len(models) > 1 else {}),
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -477,36 +502,40 @@ def stream_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str 
 
     t, started = time.perf_counter(), time.monotonic()
     deadline = started + LLM_TOTAL_BUDGET_S
-    parts, model_used, error, first_token_ms = [], None, None, None
+    parts, model_used, error, first_token_ms, used_provider = [], None, None, None, None
     if llm_configured():
         system = _system_prompt(_persona(chosen)["description"], ctx["safety"]["injection_detected"], chosen == "neutral")
         user = _human_message(ctx["prompt"], used, history)
-        for attempt in range(3):
-            try:
-                if llm_provider() == "openrouter":
-                    for kind, val in _openrouter_stream(system, user, deadline):
-                        if kind == "token":
-                            if first_token_ms is None:
-                                first_token_ms = round((time.perf_counter() - t) * 1000, 1)
-                            parts.append(val)
-                            yield {"type": "token", "text": val}
-                        else:
-                            model_used = val
-                else:   # Groq: one piece (no streaming client here)
-                    text, model_used = _generate(_persona(chosen)["description"], ctx["safety"]["injection_detected"],
-                                                 ctx["prompt"], used, history, chosen == "neutral")
-                    first_token_ms = round((time.perf_counter() - t) * 1000, 1)
-                    parts.append(text)
-                    yield {"type": "token", "text": text}
-                error = None
-                break
-            except Exception as e:  # noqa: BLE001
-                error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
-                retry = isinstance(e, LLMError) and e.retry and not parts
-                delay = 0.5 * 2 ** attempt
-                if not retry or attempt == 2 or time.monotonic() + delay > deadline:
+        providers = llm_providers()
+        for pi, prov in enumerate(providers):
+            for attempt in range(3 if pi == len(providers) - 1 else 1):   # only the last provider is retried
+                try:
+                    if prov == "openrouter":
+                        for kind, val in _openrouter_stream(system, user, deadline):
+                            if kind == "token":
+                                if first_token_ms is None:
+                                    first_token_ms = round((time.perf_counter() - t) * 1000, 1)
+                                parts.append(val)
+                                yield {"type": "token", "text": val}
+                            else:
+                                model_used = val
+                    else:   # Groq: one piece (no streaming client here)
+                        text, model_used, _p = _generate_any(_persona(chosen)["description"], ctx["safety"]["injection_detected"],
+                                                             ctx["prompt"], used, history, chosen == "neutral", providers=["groq"])
+                        first_token_ms = round((time.perf_counter() - t) * 1000, 1)
+                        parts.append(text)
+                        yield {"type": "token", "text": text}
+                    error, used_provider = None, prov
                     break
-                time.sleep(delay)
+                except Exception as e:  # noqa: BLE001
+                    error = f"LLM call failed ({type(e).__name__}): {str(e)[:200]}"
+                    retry = isinstance(e, LLMError) and e.retry and not parts
+                    delay = 0.5 * 2 ** attempt
+                    if not retry or attempt == 2 or time.monotonic() + delay > deadline:
+                        break
+                    time.sleep(delay)
+            if parts or error is None:
+                break   # answered, or died mid-answer: never switch provider after tokens were sent
 
     text = "".join(parts).strip()
     if text:
@@ -516,4 +545,4 @@ def stream_pipeline(prompt: str, history: Optional[List[Dict]] = None, bot: str 
     ctx["timings"]["answer_ms"] = round((time.perf_counter() - t) * 1000, 1)
     if first_token_ms is not None:
         ctx["timings"]["first_token_ms"] = first_token_ms
-    yield {"type": "done", "answer": _answer(ctx, text, mode, model_used, error), "timings": ctx["timings"]}
+    yield {"type": "done", "answer": _answer(ctx, text, mode, model_used, error, used_provider), "timings": ctx["timings"]}

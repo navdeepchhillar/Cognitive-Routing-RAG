@@ -11,5 +11,3 @@ __pycache__/
 
 # local QA artifacts
 .gstack/
-
-.vercel
