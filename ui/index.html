@@ -249,7 +249,7 @@ function showTrace(i) {
       <div class="body">${r.safety.injection_detected
         ? `<span class="badge bad">Injection detected</span><div class="hint">The persona lock was strengthened, and the injected instructions were ignored.</div>`
         : `<span class="badge good">Clean</span><div class="hint">No known injection phrasing found (Phase 3 regex heuristic).</div>`}</div></div>
-    <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">2</span><h3>Persona routing: FAISS similarity</h3><span class="t">${t.embed_ms + t.route_ms} ms</span></header>
+    <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">2</span><h3>Persona routing: vector similarity</h3><span class="t">${t.embed_ms + t.route_ms} ms</span></header>
       <div class="body">${routing}<div class="hint">Routed to <b>${esc(r.routing.chosen_name)}</b>: ${how}. The orange line is the threshold (${r.routing.threshold}).</div></div></div>
     <div class="step"><header style="display:flex;gap:10px;align-items:center"><span class="n">3</span><h3>Context retrieval: knowledge base + web</h3><span class="t">${(t.retrieve_ms + (t.web_ms || 0)).toFixed(0)} ms</span></header>
       <div class="body">${docs}${webDocs}<div class="hint">Knowledge-base passages with cosine ≥ ${r.retrieval.min_score} and all web results are passed to the answer step. ${esc(webNote)}</div></div></div>

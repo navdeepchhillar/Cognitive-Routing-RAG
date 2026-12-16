@@ -100,7 +100,8 @@ def health():
     return {"embeddings_ready": _state["ready"], "embeddings_error": _state["error"],
             "llm_configured": pipeline.llm_configured(), "llm_provider": pipeline.llm_provider(),
             "llm_model": pipeline.llm_model_name(), "llm_fallbacks": pipeline.llm_models()[1:],
-            "knowledge_passages": len(pipeline.KNOWLEDGE_BASE), "web_search": pipeline.web_enabled()}
+            "knowledge_passages": len(pipeline.KNOWLEDGE_BASE), "web_search": pipeline.web_enabled(),
+            "vector_index": __import__("vindex").backend_name()}
 
 
 @app.get("/api/knowledge")
